@@ -13,6 +13,7 @@ public:
 ArduinoTransport bus;
 SdoClient sdo(bus);
 Motor motor(sdo, 127);
+bool reportPowerUp = false;
 
 void setup() {
     Serial.begin(115200);
@@ -20,8 +21,9 @@ void setup() {
         Serial.println("CAN initialization failed");
         while (true) delay(100);
     }
-    Serial.println("Read-only Nanotec diagnostics, node 127, 1 Mbps");
-    Serial.println("r=status, u=voltage, p=position, v=velocity, m=mode, e=error code, g=error register,d=disable voltage");
+    Serial.println("Nanotec diagnostics and control, node 127, 1 Mbps");
+    Serial.println("r=status, u=voltage, p=position, v=velocity, m=mode, e=error code, g=error register, d=disable voltage");
+    Serial.println("b=power up in Profile Position (energizes motor; no position move triggered)");
 }
 void printResult(const Result& r) {
     if (r.code != ResultCode::Ok) {
@@ -139,13 +141,38 @@ void loop() {
         }
     }
     Result result{};
-    if (sdo.takeResult(result)) printResult(result);
+    if (sdo.takeResult(result) && !motor.onSdoResult(result, millis()))
+        printResult(result);
+    motor.tick(millis());
+    if (reportPowerUp && !motor.powerUpBusy()) {
+        reportPowerUp = false;
+        if (motor.powerUpComplete()) {
+            Serial.println("Power-up complete: Profile Position, Operation enabled");
+        } else {
+            Serial.print("Power-up failed: ");
+            Serial.println(Motor::powerUpErrorDescription(motor.powerUpError()));
+            Serial.print("Last drive state: ");
+            Serial.println(motor.GetStateName(motor.powerUpLastState()));
+            Result last{};
+            if (motor.powerUpLastResult(last) && last.code != ResultCode::Ok)
+                printResult(last);
+        }
+    }
     if (!Serial.available()) return;
     const char c = Serial.read();
     if (c == '\r' || c == '\n') return;
+    // Sequence coordination belongs to this sketch, not the SDO client.
+    if (motor.powerUpBusy()) {
+        Serial.println("Power-up active; wait before issuing another command");
+        return;
+    }
     bool accepted = false;
     const uint32_t now = millis();
     switch (c) {
+        case 'b':
+            accepted = motor.startPowerUp(Mode::Profile_position, now);
+            if (accepted) reportPowerUp = true;
+            break;
         case 'r': accepted = motor.readStatusword(now); break;
         case 'u': accepted = motor.readSupplyVoltage(now); break;
         case 'p': accepted = motor.readActualPosition(now); break;
@@ -159,5 +186,5 @@ void loop() {
     if (accepted)
         Serial.println("Request accepted");
     else
-        Serial.println("Request rejected: busy or recovery required");
+        Serial.println("Request rejected: SDO/power-up busy or recovery required");
 }
