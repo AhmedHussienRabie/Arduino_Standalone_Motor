@@ -186,23 +186,26 @@ bool Motor::onAutoSetupResult(const Result& r, uint32_t now) {
             else enterAutoStage(AutoSetupStage::CheckNanoJ, now);
             break;
         case AutoSetupStage::CheckNanoJ:
-            if (r.value & 1u) failAutoSetup(AutoSetupError::NanoJRunning);
-            else enterAutoStage(AutoSetupStage::SetMode, now);
+            if (r.value & 1u) failAutoSetup(AutoSetupError::NanoJRunning); // Bit 0 is set if NanoJ is running.
+            // Page 28: Shutdown precedes mode selection; confirm mode after enabling.
+            else enterAutoStage(AutoSetupStage::Shutdown, now);
             break;
-        case AutoSetupStage::SetMode: enterAutoStage(AutoSetupStage::VerifyMode, now); break;
+        case AutoSetupStage::SetMode: enterAutoStage(AutoSetupStage::SwitchOn, now); break;
         case AutoSetupStage::VerifyMode:
-            if (r.signedValue() == -2) enterAutoStage(AutoSetupStage::Shutdown, now);
+            if (r.signedValue() == static_cast<int8_t>(Mode::Auto_setup))
+                enterAutoStage(AutoSetupStage::Trigger, now);
             else pollAutoLater(now);
             break;
         case AutoSetupStage::Shutdown: enterAutoStage(AutoSetupStage::VerifyReady, now); break;
         case AutoSetupStage::VerifyReady:
-            if (autoLastState_ == State::Ready_to_switch_on && (r.value & 0x0200u) != 0) 
-                {enterAutoStage(AutoSetupStage::SwitchOn, now);}
+            if (autoLastState_ == State::Ready_to_switch_on && (r.value & 0x0221u) == 0x0221u)
+                {enterAutoStage(AutoSetupStage::SetMode, now);}
             else pollAutoLater(now);
             break;
         case AutoSetupStage::SwitchOn: enterAutoStage(AutoSetupStage::VerifySwitchedOn, now); break;
         case AutoSetupStage::VerifySwitchedOn:
-            if (autoLastState_ == State::Switched_on && (r.value & 0x0210u) == 0x0210u) 
+            // Page 28: statusword bits 9, 5, 4, 1, 0 must all be set.
+            if (autoLastState_ == State::Switched_on && (r.value & 0x0233u) == 0x0233u)
                 {enterAutoStage(AutoSetupStage::Enable, now);}
             else pollAutoLater(now);
             break;
@@ -210,15 +213,15 @@ bool Motor::onAutoSetupResult(const Result& r, uint32_t now) {
         case AutoSetupStage::VerifyEnabled:
             // Require a cleared completion bit before triggering; an old
             // bit 12 must not be mistaken for completion of this measurement.
-            if (autoLastState_ == State::Operation_enabled && (r.value & 0x0210u) == 0x0210u && (r.value & 0x1000u) == 0)
-                {enterAutoStage(AutoSetupStage::Trigger, now);}
+            if (autoLastState_ == State::Operation_enabled && (r.value & 0x0237u) == 0x0237u && (r.value & 0x1000u) == 0)
+                {enterAutoStage(AutoSetupStage::VerifyMode, now);}
             else pollAutoLater(now);
             break;
         case AutoSetupStage::Trigger: enterAutoStage(AutoSetupStage::Measure, now); break;
         case AutoSetupStage::Measure:
             if (autoLastState_ != State::Operation_enabled)
                 failAutoSetup(AutoSetupError::UnexpectedDriveState);
-            else if ((r.value & 0x1210u) == 0x1210u) {
+            else if ((r.value & 0x1237u) == 0x1237u) {
                 autoMeasurementComplete_ = true;
                 autoIndexFound_ = (r.value & 0x0400u) != 0;
                 enterAutoStage(AutoSetupStage::Disable, now);

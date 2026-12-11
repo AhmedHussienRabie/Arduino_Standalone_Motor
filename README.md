@@ -148,18 +148,25 @@ motor.startAutoSetup(millis());
 The existing `tick()` and `onSdoResult()` integration handles both sequences.
 Only one sequence may run on a Motor at a time; SdoClient has no ownership layer.
 Auto Setup uses the existing read/write helpers and shared drive-state command
-helper. Its sequence is:
+helper. After the two precondition checks, its command order follows the chart
+on page 28 of the PD1-C CANopen Technical Manual V1.1.0:
 
 1. Read statusword and require Switch on disabled.
 2. Read NanoJ Control 2300h (UNSIGNED32); require bit 0 clear.
-3. Set mode -2 and confirm it through 6061h.
-4. Shutdown, switch on, and enable operation, verifying each state.
-5. Require statusword bit 12 clear before issuing one 001Fh controlword to raise
-   bit 4. A stale completion flag causes a stage timeout, not false success.
-6. Poll until statusword bit 12 is set while Operation enabled. Record bit 10
+3. Write Shutdown (6040h = 0006h); verify Ready to switch on and bits 9, 5, 0.
+4. Set Auto Setup mode (6060h = FEh, signed -2).
+5. Write Switch on (6040h = 0007h); verify Switched on and bits 9, 5, 4, 1, 0.
+6. Write Enable operation (6040h = 000Fh); verify Operation enabled and bits
+   9, 5, 4, 2, 1, 0. Additionally require bit 12 clear so a stale completion
+   flag causes a stage timeout, not false success.
+7. Read 6061h and confirm FEh. Poll until confirmed or the stage times out;
+   do not trigger measurements before confirmation.
+8. Write 6040h = 001Fh once to raise bit 4 and trigger measurements.
+9. Poll until statusword bits 12, 9, 5, 4, 2, 1, 0 are set while Operation
+   enabled. Record bit 10
    as encoder-index information; no index is not by itself a failure.
-7. Disable voltage and confirm Switch on disabled.
-8. Report completion and require a **manual drive restart**.
+10. Disable voltage (6040h = 0000h) and confirm Switch on disabled.
+11. Report completion and require a **manual drive restart**.
 
 Parameters are saved automatically by the drive; the library sends no additional
 save command and no automatic restart. Keep the Arduino running while restarting
@@ -217,7 +224,8 @@ SDO aborts, TX failure, and the existing SDO/controlword behavior.
 All three suites have been compiled and linked with the split implementation using
 Arduino ARM GCC, strict warnings, and `--specs=nosys.specs`. These ARM executables
 were not run; use a native compiler with the commands above to execute the tests.
-Auto Setup tests cover preconditions, exact command sequencing, index/no-index
+Auto Setup tests cover preconditions, the page-28 command order, mode confirmation
+after enabling (including mismatch polling and timeout without triggering), index/no-index
 completion, stale flags, faults, timeouts, lost trigger acknowledgements, disable
 failure, late replies, and restart handling.
 Runtime assertions and physical motor behavior have not been verified here.
