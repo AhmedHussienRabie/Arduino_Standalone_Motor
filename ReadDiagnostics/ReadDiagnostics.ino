@@ -15,6 +15,17 @@ SdoClient sdo(bus);
 Motor motor(sdo, 127);
 bool reportPowerUp = false;
 bool reportAutoSetup = false;
+Motor::MotorActivity lastActivity = Motor::MotorActivity::Idle;
+
+void reportActivityChange() {
+    const Motor::MotorActivity current = motor.activity();
+    if (current == lastActivity) return;
+    Serial.print("Motor activity: ");
+    Serial.print(Motor::activityName(lastActivity));
+    Serial.print(" -> ");
+    Serial.println(Motor::activityName(current));
+    lastActivity = current;
+}
 
 void setup() {
     Serial.begin(115200);
@@ -150,6 +161,7 @@ void loop() {
     if (sdo.takeResult(result) && !motor.onSdoResult(result, millis()))
         printResult(result);
     motor.tick(millis());
+    reportActivityChange();
     if (reportAutoSetup && !motor.autoSetupBusy()) {
         reportAutoSetup = false;
         if (motor.autoSetupComplete()) {
@@ -184,7 +196,7 @@ void loop() {
     const char c = Serial.read();
     if (c == '\r' || c == '\n') return;
     // Sequence coordination belongs to this sketch, not the SDO client.
-    if (motor.powerUpBusy() || motor.autoSetupBusy()) {
+    if (motor.sequenceBusy()) {
         Serial.println("Motor sequence active; wait before issuing another command");
         return;
     }
@@ -209,6 +221,7 @@ void loop() {
         case 'd': accepted = motor.disableVoltage(now); break;
         default: Serial.println("Unknown command"); return;
     }
+    reportActivityChange();
     if (accepted)
         Serial.println("Request accepted");
     else

@@ -27,6 +27,37 @@ Power-up is user-triggered, never automatic at boot. It enables the drive and
 can energize the motor for position holding. It does not write a target position
 or trigger a new position move; its controlwords keep bit 4 clear.
 
+## Motor activity
+
+`motor.activity()` returns `Motor::MotorActivity`, the high-level software activity:
+
+| Activity | Meaning |
+| --- | --- |
+| `Idle` | No sequence started, or drive boot-up observed while no sequence is pending |
+| `PowerUp` | Power-up sequence running |
+| `AutoSetup` | Auto Setup sequence running |
+| `NormalOperation` | Power-up completed; available for ordinary commands |
+| `RestartRequired` | Auto Setup completed; manual drive restart required |
+| `Failed` | A sequence failed; inspect its error and last result |
+
+`tick()` dispatches through this activity to `tickPowerUp()` or `tickAutoSetup()`.
+The detailed `powerUpStage()` and `autoSetupStage()` still identify each step.
+The sketch prints activity changes, for example `Idle -> AutoSetup`.
+Use `Motor::activityName(motor.activity())` to print the current activity.
+
+`sequenceBusy()` includes an outstanding result being drained after failure.
+The result dispatcher remembers which sequence is waiting, so entering `Failed`
+does not lose late responses or allow a new sequence to start prematurely.
+An unexpected drive boot-up fails an active sequence. A boot-up with neither
+sequence pending returns the activity to `Idle` without clearing SDO recovery.
+
+Activity is software workflow, not live CiA 402 state monitoring. In particular,
+`NormalOperation` does not prove that the drive remains enabled or is moving;
+ordinary commands and later drive faults do not automatically change it. A failure
+after triggering Auto Setup still requires restart even though the activity is
+`Failed`; check `autoSetupRestartRequired()` as well. A permitted new sequence can
+start after failure once results are drained and recovery requirements are met.
+
 ## Power-up API
 
 ```cpp

@@ -365,13 +365,35 @@ public:
         unknown_state
     };
 
+    // Software activity, distinct from the drive's reported CiA 402 state.
+    enum class MotorActivity : uint8_t {
+        Idle, PowerUp, AutoSetup, NormalOperation, RestartRequired, Failed
+    };
+    MotorActivity activity() const { return activity_; }
+    // Includes draining an in-flight SDO after entering Failed.
+    bool sequenceBusy() const {
+        return activity_ == MotorActivity::PowerUp || activity_ == MotorActivity::AutoSetup ||
+               powerUpWaiting_ || autoWaiting_;
+    }
+    static const char* activityName(MotorActivity activity) {
+        switch (activity) {
+            case MotorActivity::Idle: return "Idle";
+            case MotorActivity::PowerUp: return "PowerUp";
+            case MotorActivity::AutoSetup: return "AutoSetup";
+            case MotorActivity::NormalOperation: return "NormalOperation";
+            case MotorActivity::RestartRequired: return "RestartRequired";
+            case MotorActivity::Failed: return "Failed";
+        }
+        return "Unknown";
+    }
+
     enum class PowerUpStage : uint8_t {
         Idle, ReadInitialState, SetMode, VerifyMode, SendTransition,
         VerifyTransition, Complete, Failed
     };
     enum class PowerUpError : uint8_t {
         None, StageTimeout, SdoFailure, RequestRejected,
-        InitialStateNotAllowed, UnexpectedDriveState, AlreadyEnabledInDifferentMode
+        InitialStateNotAllowed, UnexpectedDriveState, AlreadyEnabledInDifferentMode, DriveRestarted
     };
 
     // Profile Position only. No fault reset, quick-stop recovery, or motion trigger.
@@ -379,7 +401,7 @@ public:
     // onSdoResult(), then call motor.tick() from the same execution context.
     bool startPowerUp(Mode mode, uint32_t now, uint32_t stageTimeoutMs = 2000,
                       uint32_t pollIntervalMs = 20) {
-        if (powerUpBusy() || autoSetupBusy() || autoRestartRequired_ ||
+        if (sequenceBusy() || autoRestartRequired_ ||
             mode != Mode::Profile_position || node_ == 0 || node_ > 127 ||
             stageTimeoutMs == 0 || stageTimeoutMs > 0x7FFFFFFFu ||
             pollIntervalMs == 0 || pollIntervalMs >= stageTimeoutMs ||
@@ -392,6 +414,7 @@ public:
         powerUpWaiting_ = false;
         powerUpTimeout_ = stageTimeoutMs;
         powerUpPollInterval_ = pollIntervalMs;
+        activity_ = MotorActivity::PowerUp;
         enterPowerUpStage(PowerUpStage::ReadInitialState, now);
         return true;
     }
@@ -417,6 +440,7 @@ public:
             case PowerUpError::InitialStateNotAllowed: return "Initial drive state not allowed";
             case PowerUpError::UnexpectedDriveState: return "Unexpected drive state";
             case PowerUpError::AlreadyEnabledInDifferentMode: return "Already enabled in another mode";
+            case PowerUpError::DriveRestarted: return "Drive restarted during power-up";
         }
         return "Unknown power-up error";
     }
@@ -435,7 +459,7 @@ public:
     bool startAutoSetup(uint32_t now, uint32_t measurementTimeoutMs = 120000,
                         uint32_t stageTimeoutMs = 5000, uint32_t sdoTimeoutMs = 1000,
                         uint32_t pollIntervalMs = 100) {
-        if (autoSetupBusy() || powerUpBusy() || autoRestartRequired_ ||
+        if (sequenceBusy() || autoRestartRequired_ ||
             client_.busy() || client_.recoveryRequired() || node_ == 0 || node_ > 127 ||
             measurementTimeoutMs == 0 || measurementTimeoutMs > 0x7FFFFFFFu ||
             stageTimeoutMs == 0 || stageTimeoutMs > 0x7FFFFFFFu ||
@@ -455,6 +479,7 @@ public:
         autoIndexFound_ = false;
         autoDisabledConfirmed_ = false;
         powerUpStage_ = PowerUpStage::Idle;
+        activity_ = MotorActivity::AutoSetup;
         enterAutoStage(AutoSetupStage::CheckDisabled, now);
         return true;
     }
@@ -494,14 +519,26 @@ public:
         if (autoSetupBusy()) {
             failAutoSetup(AutoSetupError::DriveRestarted);
             // A frame during a sequence is not accepted as its final restart.
+        } else if (powerUpBusy()) {
+            failPowerUp(PowerUpError::DriveRestarted);
         } else {
             autoRestartRequired_ = false;
+            activity_ = MotorActivity::Idle;
+            powerUpStage_ = PowerUpStage::Idle;
         }
         return true;
     }
 
     void tick(uint32_t now) {
-        if (autoSetupBusy()) { tickAutoSetup(now); return; }
+        switch (activity_) {
+            case MotorActivity::PowerUp: tickPowerUp(now); break;
+            case MotorActivity::AutoSetup: tickAutoSetup(now); break;
+            default: break;
+        }
+    }
+
+private:
+    void tickPowerUp(uint32_t now) {
         if (!powerUpActive()) return;
         if (powerUpExpired(now)) { failPowerUp(PowerUpError::StageTimeout); return; }
         if (powerUpWaiting_ || client_.busy()) return;
@@ -532,10 +569,18 @@ public:
         }
     }
 
+public:
     // Call only with results obtained from client_.takeResult(). An unrelated
     // result returns false and may be printed by the sketch as diagnostics.
     bool onSdoResult(const Result& result, uint32_t now) {
-        if (onAutoSetupResult(result, now)) return true;
+        // Route by the outstanding request, even after activity becomes Failed.
+        if (autoWaiting_) return onAutoSetupResult(result, now);
+        if (powerUpWaiting_) return onPowerUpResult(result, now);
+        return false;
+    }
+
+private:
+    bool onPowerUpResult(const Result& result, uint32_t now) {
         if (!powerUpWaiting_ || !matchesPowerUpResult(result)) return false;
         powerUpWaiting_ = false;
         powerUpLastResult_ = result;
@@ -590,6 +635,7 @@ public:
         return true;
     }
 
+public:
     State decodeStatusword(uint16_t statusword)
     {
         if ((statusword & 0x004F) == 0x0000)
@@ -956,6 +1002,7 @@ public:
 private:
     SdoClient& client_;
     uint8_t node_;
+    MotorActivity activity_ = MotorActivity::Idle;
     AutoSetupStage autoStage_ = AutoSetupStage::Idle;
     AutoSetupStage autoRequestStage_ = AutoSetupStage::Idle;
     AutoSetupError autoError_ = AutoSetupError::None;
@@ -978,11 +1025,11 @@ private:
         }
     }
     bool autoActive() const {
-        return autoStage_ != AutoSetupStage::Idle && autoStage_ != AutoSetupStage::Failed &&
-               autoStage_ != AutoSetupStage::RestartRequired;
+        return activity_ == MotorActivity::AutoSetup;
     }
     void enterAutoStage(AutoSetupStage stage, uint32_t now) {
         autoStage_ = stage;
+        if (stage == AutoSetupStage::RestartRequired) activity_ = MotorActivity::RestartRequired;
         autoStarted_ = now;
         autoPollDelayed_ = false;
     }
@@ -994,6 +1041,7 @@ private:
     void failAutoSetup(AutoSetupError error) {
         autoError_ = error;
         autoStage_ = AutoSetupStage::Failed;
+        activity_ = MotorActivity::Failed;
         // Failure is not proof of standstill. Drain a pending result; never retry
         // the measurement trigger or claim that the drive was disabled.
     }
@@ -1168,8 +1216,7 @@ private:
     }
 
     bool powerUpActive() const {
-        return powerUpStage_ != PowerUpStage::Idle && powerUpStage_ != PowerUpStage::Complete &&
-               powerUpStage_ != PowerUpStage::Failed;
+        return activity_ == MotorActivity::PowerUp;
     }
     bool powerUpExpired(uint32_t now) const {
         return uint32_t(now - powerUpStageStarted_) >= powerUpTimeout_;
@@ -1190,6 +1237,7 @@ private:
     void failPowerUp(PowerUpError error) {
         powerUpError_ = error;
         powerUpStage_ = PowerUpStage::Failed;
+        activity_ = MotorActivity::Failed;
         // Do not cancel a pending SDO. Keep waiting until its result is drained.
     }
     void choosePowerUpTransition(uint32_t now) {
@@ -1211,6 +1259,7 @@ private:
                     enterPowerUpStage(PowerUpStage::VerifyTransition, now);
                 } else {
                     powerUpStage_ = PowerUpStage::Complete;
+                    activity_ = MotorActivity::NormalOperation;
                 }
                 return;
             default:
