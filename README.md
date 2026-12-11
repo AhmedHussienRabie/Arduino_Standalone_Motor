@@ -1,8 +1,28 @@
 # Arduino Standalone Motor
 
 Nanotec CANopen diagnostics and Profile Position power-up using Arduino_CAN.
-Open `ReadDiagnostics/ReadDiagnostics.ino` in Arduino IDE. The header beside that
-sketch is the source used by both the sketch and the tests in this repository.
+Open `ReadDiagnostics/ReadDiagnostics.ino` in Arduino IDE. Keep all headers and
+`.cpp` files beside the sketch; Arduino compiles them together. The same source
+files are linked into the host tests.
+
+## Source layout
+
+| File | Responsibility |
+| --- | --- |
+| `ReadDiagnostics.ino` | Hardware transport adapter, CAN routing, serial commands and reports |
+| `NanotecCANopen.h` | Public entry point; keep including this from sketches |
+| `NanotecTypes.h` | Frames, results, modes, diagnostic structures and frame classification |
+| `NanotecTransport.h` | Abstract CAN transport interface |
+| `NanotecSdoClient.h` / `.cpp` | SDO declaration and request/reply/timeout implementation |
+| `NanotecMotor.h` | Motor API, nested enums, private helpers and state members |
+| `NanotecMotor.cpp` | Object access, commands, activity dispatch and shared transitions |
+| `NanotecDiagnostics.cpp` | Mode, state, error, EMCY and heartbeat decoders |
+| `NanotecPowerUp.cpp` | Power-up sequence and its status/error accessors |
+| `NanotecAutoSetup.cpp` | Auto Setup sequence and its status/error accessors |
+
+`Motor` remains one class with its implementations organized across files. The
+public method names and default arguments are unchanged. This is no longer a
+header-only implementation: copying only `NanotecCANopen.h` is insufficient.
 
 The sketch uses node 127, 1 Mbps CAN, and 115200 baud serial. Set these to match
 your hardware before use. The complete sketch has been build-checked for
@@ -177,21 +197,26 @@ From the repository root, with a native C++11 compiler and assertions enabled:
 
 ```sh
 mkdir -p tmp
-g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/power_up_test.cpp -o tmp/power_up_test
+g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/power_up_test.cpp ReadDiagnostics/*.cpp -o tmp/power_up_test
 ./tmp/power_up_test
-g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/sdo_client_test.cpp -o tmp/sdo_client_test
+g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/sdo_client_test.cpp ReadDiagnostics/*.cpp -o tmp/sdo_client_test
 ./tmp/sdo_client_test
-g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/auto_setup_test.cpp -o tmp/auto_setup_test
+g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/auto_setup_test.cpp ReadDiagnostics/*.cpp -o tmp/auto_setup_test
 ./tmp/auto_setup_test
 ```
 
 On Windows, create `tmp` with PowerShell `New-Item -ItemType Directory -Force tmp`,
-use `.exe` output names, and run those executables. Tests use mock CAN transport
+use `.exe` output names, and run those executables. In PowerShell, collect the
+source files with `$sources = (Get-ChildItem ReadDiagnostics/*.cpp).FullName`
+and pass `$sources` to `g++` in place of `ReadDiagnostics/*.cpp`.
+Tests use mock CAN transport
 and do not access a motor. They cover transitions, starting states, exclusive
 shared-client busy handling, mode verification, polling, timeouts, rollover, late replies, faults,
 SDO aborts, TX failure, and the existing SDO/controlword behavior.
 
-All three suites have been compile-checked with Arduino ARM GCC and strict warnings.
+All three suites have been compiled and linked with the split implementation using
+Arduino ARM GCC, strict warnings, and `--specs=nosys.specs`. These ARM executables
+were not run; use a native compiler with the commands above to execute the tests.
 Auto Setup tests cover preconditions, exact command sequencing, index/no-index
 completion, stale flags, faults, timeouts, lost trigger acknowledgements, disable
 failure, late replies, and restart handling.
