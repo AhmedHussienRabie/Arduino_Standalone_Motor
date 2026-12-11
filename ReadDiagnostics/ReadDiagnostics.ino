@@ -14,6 +14,7 @@ ArduinoTransport bus;
 SdoClient sdo(bus);
 Motor motor(sdo, 127);
 bool reportPowerUp = false;
+bool reportAutoSetup = false;
 
 void setup() {
     Serial.begin(115200);
@@ -24,6 +25,8 @@ void setup() {
     Serial.println("Nanotec diagnostics and control, node 127, 1 Mbps");
     Serial.println("r=status, u=voltage, p=position, v=velocity, m=mode, e=error code, g=error register, d=disable voltage");
     Serial.println("b=power up in Profile Position (energizes motor; no position move triggered)");
+    Serial.println("a=Auto Setup: drive disabled, motor unloaded/free to rotate, NanoJ stopped");
+    Serial.println("Auto Setup moves the motor; restart the drive manually after completion");
 }
 void printResult(const Result& r) {
     if (r.code != ResultCode::Ok) {
@@ -116,6 +119,9 @@ void loop() {
         if (!msg.isStandardId() || msg.data_length > 8) continue;
         Frame f{}; f.id = msg.getStandardId(); f.dlc = msg.data_length;
         for (uint8_t j = 0; j < f.dlc; ++j) f.data[j] = msg.data[j];
+        const bool restartWasRequired = motor.autoSetupRestartRequired();
+        if (motor.onBootUp(f) && restartWasRequired && !motor.autoSetupRestartRequired())
+            Serial.println("Drive boot-up observed: Auto Setup restart requirement cleared");
         Serial.print("RX: "); Serial.println(msg);
         if (sdo.onFrame(f)) continue;
         if (isEmcy(f)) {
@@ -144,6 +150,22 @@ void loop() {
     if (sdo.takeResult(result) && !motor.onSdoResult(result, millis()))
         printResult(result);
     motor.tick(millis());
+    if (reportAutoSetup && !motor.autoSetupBusy()) {
+        reportAutoSetup = false;
+        if (motor.autoSetupComplete()) {
+            Serial.println("Auto Setup complete; drive disabled. Restart the drive manually now.");
+            Serial.print("Encoder index found: ");
+            Serial.println(motor.autoSetupIndexFound() ? "yes" : "no");
+        } else {
+            Serial.print("Auto Setup failed: ");
+            Serial.println(Motor::autoSetupErrorDescription(motor.autoSetupError()));
+            Serial.println("Failure does not confirm motor stop or disabled voltage.");
+            if (motor.autoSetupRestartRequired())
+                Serial.println("Measurement may have run; manually restart before another sequence.");
+            Result last{};
+            if (motor.autoSetupLastResult(last) && last.code != ResultCode::Ok) printResult(last);
+        }
+    }
     if (reportPowerUp && !motor.powerUpBusy()) {
         reportPowerUp = false;
         if (motor.powerUpComplete()) {
@@ -162,13 +184,17 @@ void loop() {
     const char c = Serial.read();
     if (c == '\r' || c == '\n') return;
     // Sequence coordination belongs to this sketch, not the SDO client.
-    if (motor.powerUpBusy()) {
-        Serial.println("Power-up active; wait before issuing another command");
+    if (motor.powerUpBusy() || motor.autoSetupBusy()) {
+        Serial.println("Motor sequence active; wait before issuing another command");
         return;
     }
     bool accepted = false;
     const uint32_t now = millis();
     switch (c) {
+        case 'a':
+            accepted = motor.startAutoSetup(now);
+            if (accepted) reportAutoSetup = true;
+            break;
         case 'b':
             accepted = motor.startPowerUp(Mode::Profile_position, now);
             if (accepted) reportPowerUp = true;
@@ -186,5 +212,5 @@ void loop() {
     if (accepted)
         Serial.println("Request accepted");
     else
-        Serial.println("Request rejected: SDO/power-up busy or recovery required");
+        Serial.println("Request rejected: sequence/SDO busy, recovery or Auto Setup restart required");
 }

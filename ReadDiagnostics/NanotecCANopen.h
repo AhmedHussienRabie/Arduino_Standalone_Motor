@@ -229,8 +229,9 @@ private:
 class Motor {
 public:
     Motor(SdoClient& client, uint8_t node) : client_(client), node_(node) {}
-    bool readObject(uint16_t index, uint8_t sub, uint8_t bytes, uint32_t now) {
-        return client_.read(node_, index, sub, bytes, now);
+    bool readObject(uint16_t index, uint8_t sub, uint8_t bytes, uint32_t now,
+                    uint32_t timeoutMs = 250) {
+        return client_.read(node_, index, sub, bytes, now, timeoutMs);
     }
     // Generic expedited write; bytes must match the object's dictionary type.
     bool writeObject(uint16_t index, uint8_t sub, uint32_t value, uint8_t bytes,
@@ -279,20 +280,20 @@ public:
         return writeControlword(0x0080, now, timeoutMs);
     }
     //To set the mode of the CiA 402 controller
-    bool setMode(Mode mode, uint32_t now)
+    bool setMode(Mode mode, uint32_t now, uint32_t timeoutMs = 250)
     {
         return writeObject(
             0x6060,
             0x00,
             static_cast<uint8_t>(mode),
             1,
-            now
+            now, timeoutMs
         );
     }
 
     // Object dictionary convenience reads.
     bool readControlword(uint32_t now) { return readObject(0x6040, 0, 2, now); }
-    bool readStatusword(uint32_t now) { return readObject(0x6041, 0, 2, now); }
+    bool readStatusword(uint32_t now, uint32_t timeoutMs = 250) { return readObject(0x6041, 0, 2, now, timeoutMs); }
     bool readErrorRegister(uint32_t now) { return readObject(0x1001, 0, 1, now); }
     bool readErrorCode(uint32_t now) { return readObject(0x603F, 0, 2, now); }
     bool readNumberOfErrors(uint32_t now) { return readObject(0x1003, 0x00, 1, now); }
@@ -305,7 +306,14 @@ public:
     }
     bool readActualPosition(uint32_t now) { return readObject(0x6064, 0, 4, now); }
     bool readActualVelocity(uint32_t now) { return readObject(0x606C, 0, 4, now); }
-    bool readMode(uint32_t now) { return readObject(0x6061, 0, 1, now); }
+    bool readMode(uint32_t now, uint32_t timeoutMs = 250) { return readObject(0x6061, 0, 1, now, timeoutMs); }
+    bool readNanoJControl(uint32_t now, uint32_t timeoutMs = 250) {
+        return readObject(0x2300, 0, 4, now, timeoutMs);
+    }
+    // Auto Setup mode must already be confirmed and enabled with bit 4 clear.
+    bool triggerAutoSetup(uint32_t now, uint32_t timeoutMs = 250) {
+        return writeControlword(0x001F, now, timeoutMs);
+    }
     bool readSupplyVoltage(uint32_t now) { return readObject(0x4014, 1, 4, now); }
     bool readSupportedDriveModes(uint32_t now)
     {
@@ -371,7 +379,8 @@ public:
     // onSdoResult(), then call motor.tick() from the same execution context.
     bool startPowerUp(Mode mode, uint32_t now, uint32_t stageTimeoutMs = 2000,
                       uint32_t pollIntervalMs = 20) {
-        if (powerUpBusy() || mode != Mode::Profile_position || node_ == 0 || node_ > 127 ||
+        if (powerUpBusy() || autoSetupBusy() || autoRestartRequired_ ||
+            mode != Mode::Profile_position || node_ == 0 || node_ > 127 ||
             stageTimeoutMs == 0 || stageTimeoutMs > 0x7FFFFFFFu ||
             pollIntervalMs == 0 || pollIntervalMs >= stageTimeoutMs ||
             client_.busy() || client_.recoveryRequired()) return false;
@@ -412,7 +421,87 @@ public:
         return "Unknown power-up error";
     }
 
+    enum class AutoSetupStage : uint8_t {
+        Idle, CheckDisabled, CheckNanoJ, SetMode, VerifyMode,
+        Shutdown, VerifyReady, SwitchOn, VerifySwitchedOn, Enable, VerifyEnabled,
+        Trigger, Measure, Disable, VerifyDisabled, RestartRequired, Failed
+    };
+    enum class AutoSetupError : uint8_t {
+        None, DriveNotDisabled, NanoJRunning, UnexpectedDriveState,
+        StageTimeout, MeasurementTimeout, SdoFailure, RequestRejected, DriveRestarted
+    };
+    // Caller must ensure the motor is unloaded and free to rotate (manual pp. 26-28).
+    // Defaults are application time budgets, not durations guaranteed by the manual.
+    bool startAutoSetup(uint32_t now, uint32_t measurementTimeoutMs = 120000,
+                        uint32_t stageTimeoutMs = 5000, uint32_t sdoTimeoutMs = 1000,
+                        uint32_t pollIntervalMs = 100) {
+        if (autoSetupBusy() || powerUpBusy() || autoRestartRequired_ ||
+            client_.busy() || client_.recoveryRequired() || node_ == 0 || node_ > 127 ||
+            measurementTimeoutMs == 0 || measurementTimeoutMs > 0x7FFFFFFFu ||
+            stageTimeoutMs == 0 || stageTimeoutMs > 0x7FFFFFFFu ||
+            sdoTimeoutMs == 0 || sdoTimeoutMs >= stageTimeoutMs ||
+            sdoTimeoutMs >= measurementTimeoutMs || pollIntervalMs == 0 ||
+            pollIntervalMs >= stageTimeoutMs || pollIntervalMs >= measurementTimeoutMs)
+            return false;
+        autoMeasurementTimeout_ = measurementTimeoutMs;
+        autoStageTimeout_ = stageTimeoutMs;
+        autoSdoTimeout_ = sdoTimeoutMs;
+        autoPollInterval_ = pollIntervalMs;
+        autoError_ = AutoSetupError::None;
+        autoLastState_ = State::unknown_state;
+        autoHasResult_ = false;
+        autoWaiting_ = false;
+        autoMeasurementComplete_ = false;
+        autoIndexFound_ = false;
+        autoDisabledConfirmed_ = false;
+        powerUpStage_ = PowerUpStage::Idle;
+        enterAutoStage(AutoSetupStage::CheckDisabled, now);
+        return true;
+    }
+    bool autoSetupBusy() const { return autoActive() || autoWaiting_; }
+    bool autoSetupComplete() const { return autoStage_ == AutoSetupStage::RestartRequired; }
+    bool autoSetupRestartRequired() const { return autoRestartRequired_; }
+    bool autoSetupMeasurementComplete() const { return autoMeasurementComplete_; }
+    bool autoSetupIndexFound() const { return autoIndexFound_; }
+    bool autoSetupDisabledConfirmed() const { return autoDisabledConfirmed_; }
+    AutoSetupStage autoSetupStage() const { return autoStage_; }
+    AutoSetupError autoSetupError() const { return autoError_; }
+    State autoSetupLastState() const { return autoLastState_; }
+    bool autoSetupLastResult(Result& out) const {
+        if (!autoHasResult_) return false;
+        out = autoLastResult_;
+        return true;
+    }
+    static const char* autoSetupErrorDescription(AutoSetupError error) {
+        switch (error) {
+            case AutoSetupError::None: return "None";
+            case AutoSetupError::DriveNotDisabled: return "Drive must be Switch on disabled";
+            case AutoSetupError::NanoJRunning: return "Stop NanoJ before Auto Setup";
+            case AutoSetupError::UnexpectedDriveState: return "Unexpected drive state";
+            case AutoSetupError::StageTimeout: return "Auto Setup stage timed out";
+            case AutoSetupError::MeasurementTimeout: return "Auto Setup measurement timed out";
+            case AutoSetupError::SdoFailure: return "Auto Setup SDO failed";
+            case AutoSetupError::RequestRejected: return "Auto Setup SDO rejected";
+            case AutoSetupError::DriveRestarted: return "Drive restarted during Auto Setup";
+        }
+        return "Unknown Auto Setup error";
+    }
+    // Route a freshly received boot-up frame here after physically restarting
+    // the drive. This never sends a reset or clears SDO recovery requirements.
+    bool onBootUp(const Frame& frame) {
+        if (!isHeartbeat(frame) || frame.id != 0x700 + node_ || frame.data[0] != 0)
+            return false;
+        if (autoSetupBusy()) {
+            failAutoSetup(AutoSetupError::DriveRestarted);
+            // A frame during a sequence is not accepted as its final restart.
+        } else {
+            autoRestartRequired_ = false;
+        }
+        return true;
+    }
+
     void tick(uint32_t now) {
+        if (autoSetupBusy()) { tickAutoSetup(now); return; }
         if (!powerUpActive()) return;
         if (powerUpExpired(now)) { failPowerUp(PowerUpError::StageTimeout); return; }
         if (powerUpWaiting_ || client_.busy()) return;
@@ -433,12 +522,7 @@ public:
                 accepted = readMode(now);
                 break;
             case PowerUpStage::SendTransition:
-                switch (powerUpExpectedState_) {
-                    case State::Ready_to_switch_on: accepted = shutdown(now); break;
-                    case State::Switched_on: accepted = switchOn(now); break;
-                    case State::Operation_enabled: accepted = enableOperation(now); break;
-                    default: break;
-                }
+                accepted = requestDriveState(powerUpExpectedState_, now);
                 break;
             default: return;
         }
@@ -451,6 +535,7 @@ public:
     // Call only with results obtained from client_.takeResult(). An unrelated
     // result returns false and may be printed by the sketch as diagnostics.
     bool onSdoResult(const Result& result, uint32_t now) {
+        if (onAutoSetupResult(result, now)) return true;
         if (!powerUpWaiting_ || !matchesPowerUpResult(result)) return false;
         powerUpWaiting_ = false;
         powerUpLastResult_ = result;
@@ -871,6 +956,184 @@ public:
 private:
     SdoClient& client_;
     uint8_t node_;
+    AutoSetupStage autoStage_ = AutoSetupStage::Idle;
+    AutoSetupStage autoRequestStage_ = AutoSetupStage::Idle;
+    AutoSetupError autoError_ = AutoSetupError::None;
+    State autoLastState_ = State::unknown_state;
+    Result autoLastResult_{};
+    uint32_t autoStarted_ = 0, autoPollStarted_ = 0;
+    uint32_t autoMeasurementTimeout_ = 120000, autoStageTimeout_ = 5000;
+    uint32_t autoSdoTimeout_ = 1000, autoPollInterval_ = 100;
+    bool autoWaiting_ = false, autoPollDelayed_ = false, autoHasResult_ = false;
+    bool autoRestartRequired_ = false, autoMeasurementComplete_ = false;
+    bool autoIndexFound_ = false, autoDisabledConfirmed_ = false;
+
+    bool requestDriveState(State target, uint32_t now, uint32_t timeoutMs = 250) {
+        switch (target) {
+            case State::Ready_to_switch_on: return shutdown(now, timeoutMs);
+            case State::Switched_on: return switchOn(now, timeoutMs);
+            case State::Operation_enabled: return enableOperation(now, timeoutMs);
+            case State::Switch_on_disabled: return disableVoltage(now, timeoutMs);
+            default: return false;
+        }
+    }
+    bool autoActive() const {
+        return autoStage_ != AutoSetupStage::Idle && autoStage_ != AutoSetupStage::Failed &&
+               autoStage_ != AutoSetupStage::RestartRequired;
+    }
+    void enterAutoStage(AutoSetupStage stage, uint32_t now) {
+        autoStage_ = stage;
+        autoStarted_ = now;
+        autoPollDelayed_ = false;
+    }
+    void pollAutoLater(uint32_t now) { autoPollStarted_ = now; autoPollDelayed_ = true; }
+    bool autoExpired(uint32_t now) const {
+        return uint32_t(now - autoStarted_) >= (autoStage_ == AutoSetupStage::Measure
+            ? autoMeasurementTimeout_ : autoStageTimeout_);
+    }
+    void failAutoSetup(AutoSetupError error) {
+        autoError_ = error;
+        autoStage_ = AutoSetupStage::Failed;
+        // Failure is not proof of standstill. Drain a pending result; never retry
+        // the measurement trigger or claim that the drive was disabled.
+    }
+    void autoTimeout() {
+        failAutoSetup(autoStage_ == AutoSetupStage::Measure
+            ? AutoSetupError::MeasurementTimeout : AutoSetupError::StageTimeout);
+    }
+    void tickAutoSetup(uint32_t now) {
+        if (!autoActive()) return;
+        if (autoExpired(now)) { autoTimeout(); return; }
+        if (autoWaiting_ || client_.busy()) return;
+        if (autoPollDelayed_ && uint32_t(now - autoPollStarted_) < autoPollInterval_) return;
+        autoPollDelayed_ = false;
+        autoRequestStage_ = autoStage_;
+        bool accepted = false;
+        switch (autoStage_) {
+            case AutoSetupStage::CheckDisabled:
+            case AutoSetupStage::VerifyReady:
+            case AutoSetupStage::VerifySwitchedOn:
+            case AutoSetupStage::VerifyEnabled:
+            case AutoSetupStage::Measure:
+            case AutoSetupStage::VerifyDisabled:
+                accepted = readStatusword(now, autoSdoTimeout_); break;
+            case AutoSetupStage::CheckNanoJ:
+                accepted = readNanoJControl(now, autoSdoTimeout_); break;
+            case AutoSetupStage::SetMode:
+                accepted = setMode(Mode::Auto_setup, now, autoSdoTimeout_); break;
+            case AutoSetupStage::VerifyMode:
+                accepted = readMode(now, autoSdoTimeout_); break;
+            case AutoSetupStage::Shutdown:
+                accepted = requestDriveState(State::Ready_to_switch_on, now, autoSdoTimeout_); break;
+            case AutoSetupStage::SwitchOn:
+                accepted = requestDriveState(State::Switched_on, now, autoSdoTimeout_); break;
+            case AutoSetupStage::Enable:
+                accepted = requestDriveState(State::Operation_enabled, now, autoSdoTimeout_); break;
+            case AutoSetupStage::Trigger:
+                accepted = triggerAutoSetup(now, autoSdoTimeout_);
+                // Even a lost ACK/TX error leaves execution uncertain. Require a
+                // manual restart before another sequence once a trigger is attempted.
+                if (accepted) autoRestartRequired_ = true;
+                break;
+            case AutoSetupStage::Disable:
+                accepted = requestDriveState(State::Switch_on_disabled, now, autoSdoTimeout_); break;
+            default: return;
+        }
+        autoWaiting_ = accepted;
+        if (!accepted) failAutoSetup(AutoSetupError::RequestRejected);
+    }
+    bool matchesAutoResult(const Result& r) const {
+        if (r.node != node_ || r.sub != 0) return false;
+        switch (autoRequestStage_) {
+            case AutoSetupStage::CheckNanoJ:
+                return r.operation == SdoOperation::Read && r.index == 0x2300;
+            case AutoSetupStage::SetMode:
+                return r.operation == SdoOperation::Write && r.index == 0x6060;
+            case AutoSetupStage::VerifyMode:
+                return r.operation == SdoOperation::Read && r.index == 0x6061;
+            case AutoSetupStage::Shutdown:
+            case AutoSetupStage::SwitchOn:
+            case AutoSetupStage::Enable:
+            case AutoSetupStage::Trigger:
+            case AutoSetupStage::Disable:
+                return r.operation == SdoOperation::Write && r.index == 0x6040;
+            default:
+                return r.operation == SdoOperation::Read && r.index == 0x6041;
+        }
+    }
+    bool onAutoSetupResult(const Result& r, uint32_t now) {
+        if (!autoWaiting_ || !matchesAutoResult(r)) return false;
+        autoWaiting_ = false;
+        autoLastResult_ = r;
+        autoHasResult_ = true;
+        if (autoStage_ == AutoSetupStage::Failed) return true;
+        if (r.code != ResultCode::Ok) { failAutoSetup(AutoSetupError::SdoFailure); return true; }
+        if (autoExpired(now)) { autoTimeout(); return true; }
+        if (r.operation == SdoOperation::Read && r.index == 0x6041) {
+            autoLastState_ = decodeStatusword(static_cast<uint16_t>(r.value));
+            if (autoStage_ != AutoSetupStage::CheckDisabled &&
+                (autoLastState_ == State::Fault || autoLastState_ == State::Fault_reaction_active ||
+                 autoLastState_ == State::Quick_stop_active || autoLastState_ == State::unknown_state)) {
+                failAutoSetup(AutoSetupError::UnexpectedDriveState);
+                return true;
+            }
+        }
+        switch (autoStage_) {
+            case AutoSetupStage::CheckDisabled:
+                if (autoLastState_ != State::Switch_on_disabled)
+                    failAutoSetup(AutoSetupError::DriveNotDisabled);
+                else enterAutoStage(AutoSetupStage::CheckNanoJ, now);
+                break;
+            case AutoSetupStage::CheckNanoJ:
+                if (r.value & 1u) failAutoSetup(AutoSetupError::NanoJRunning);
+                else enterAutoStage(AutoSetupStage::SetMode, now);
+                break;
+            case AutoSetupStage::SetMode: enterAutoStage(AutoSetupStage::VerifyMode, now); break;
+            case AutoSetupStage::VerifyMode:
+                if (r.signedValue() == -2) enterAutoStage(AutoSetupStage::Shutdown, now);
+                else pollAutoLater(now);
+                break;
+            case AutoSetupStage::Shutdown: enterAutoStage(AutoSetupStage::VerifyReady, now); break;
+            case AutoSetupStage::VerifyReady:
+                if (autoLastState_ == State::Ready_to_switch_on && (r.value & 0x0200u) != 0) 
+                    {enterAutoStage(AutoSetupStage::SwitchOn, now);}
+                else pollAutoLater(now);
+                break;
+            case AutoSetupStage::SwitchOn: enterAutoStage(AutoSetupStage::VerifySwitchedOn, now); break;
+            case AutoSetupStage::VerifySwitchedOn:
+                if (autoLastState_ == State::Switched_on && (r.value & 0x0210u) == 0x0210u) 
+                    {enterAutoStage(AutoSetupStage::Enable, now);}
+                else pollAutoLater(now);
+                break;
+            case AutoSetupStage::Enable: enterAutoStage(AutoSetupStage::VerifyEnabled, now); break;
+            case AutoSetupStage::VerifyEnabled:
+                // Require a cleared completion bit before triggering; an old
+                // bit 12 must not be mistaken for completion of this measurement.
+                if (autoLastState_ == State::Operation_enabled && (r.value & 0x0210u) == 0x0210u && (r.value & 0x1000u) == 0)
+                    {enterAutoStage(AutoSetupStage::Trigger, now);}
+                else pollAutoLater(now);
+                break;
+            case AutoSetupStage::Trigger: enterAutoStage(AutoSetupStage::Measure, now); break;
+            case AutoSetupStage::Measure:
+                if (autoLastState_ != State::Operation_enabled)
+                    failAutoSetup(AutoSetupError::UnexpectedDriveState);
+                else if ((r.value & 0x1210u) == 0x1210u) {
+                    autoMeasurementComplete_ = true;
+                    autoIndexFound_ = (r.value & 0x0400u) != 0;
+                    enterAutoStage(AutoSetupStage::Disable, now);
+                } else pollAutoLater(now);
+                break;
+            case AutoSetupStage::Disable: enterAutoStage(AutoSetupStage::VerifyDisabled, now); break;
+            case AutoSetupStage::VerifyDisabled:
+                if (autoLastState_ == State::Switch_on_disabled) {
+                    autoDisabledConfirmed_ = true;
+                    enterAutoStage(AutoSetupStage::RestartRequired, now);
+                } else pollAutoLater(now);
+                break;
+            default: break;
+        }
+        return true;
+    }
     PowerUpStage powerUpStage_ = PowerUpStage::Idle;
     PowerUpError powerUpError_ = PowerUpError::None;
     Mode powerUpMode_ = Mode::Profile_position;

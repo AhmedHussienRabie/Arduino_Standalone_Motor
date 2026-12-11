@@ -21,6 +21,7 @@ your hardware before use. The complete sketch has been build-checked for
 | `g` | Read error register |
 | `d` | Request disable voltage |
 | `b` | Start Profile Position power-up |
+| `a` | Start Auto Setup commissioning (motor moves) |
 
 Power-up is user-triggered, never automatic at boot. It enables the drive and
 can energize the motor for position holding. It does not write a target position
@@ -67,7 +68,7 @@ timing comparisons tolerate `millis()` rollover.
 The SDO client has no request ownership or reservation. It only rejects requests
 while a transaction/result is pending or recovery is required. Power-up uses the
 normal `read()`/`write()` API and waits when the client is busy. The sketch defers
-serial commands (including `d`) while power-up runs. Other callers must coordinate
+serial commands (including `d`) while power-up or Auto Setup runs. Other callers must coordinate
 their requests themselves; do not run concurrent power-up sequences on the same
 client. This version has no cancellation/preemption command.
 
@@ -80,6 +81,65 @@ external SDO channel recovery procedure is required before starting again.
 Behavior follows the local PD1C CANopen manual V1.1.0, pp. 40-41 (state machine),
 98-99 (SDO), 323-324 (controlword/statusword), and 336-337 (operating mode).
 
+## Auto Setup commissioning
+
+Run Auto Setup during initial commissioning or after changing the motor/feedback
+sensors, not on every startup. Before entering `a`, the motor must be unloaded,
+free to rotate in both directions, and not touched during the procedure. Stop
+NanoJ first. Enter `d` if needed and wait for the drive to report **Switch on
+disabled**. The sequence rejects any other starting state; it does not disable
+an already-enabled drive as part of its precondition check.
+
+```cpp
+motor.startAutoSetup(millis());
+```
+
+The existing `tick()` and `onSdoResult()` integration handles both sequences.
+Only one sequence may run on a Motor at a time; SdoClient has no ownership layer.
+Auto Setup uses the existing read/write helpers and shared drive-state command
+helper. Its sequence is:
+
+1. Read statusword and require Switch on disabled.
+2. Read NanoJ Control 2300h (UNSIGNED32); require bit 0 clear.
+3. Set mode -2 and confirm it through 6061h.
+4. Shutdown, switch on, and enable operation, verifying each state.
+5. Require statusword bit 12 clear before issuing one 001Fh controlword to raise
+   bit 4. A stale completion flag causes a stage timeout, not false success.
+6. Poll until statusword bit 12 is set while Operation enabled. Record bit 10
+   as encoder-index information; no index is not by itself a failure.
+7. Disable voltage and confirm Switch on disabled.
+8. Report completion and require a **manual drive restart**.
+
+Parameters are saved automatically by the drive; the library sends no additional
+save command and no automatic restart. Keep the Arduino running while restarting
+the motor controller so it can observe the new boot-up frame. The sketch calls
+`motor.onBootUp(frame)` on received frames; a boot-up from the correct node clears
+the restart requirement after the sequence has finished. An ordinary heartbeat
+does not clear it. A boot-up during the sequence fails the sequence instead.
+This does not clear an SDO recovery requirement or re-enable the drive.
+
+`autoSetupComplete()` means measurement and final disable verification succeeded.
+`autoSetupRestartRequired()` remains set until the manual restart is observed.
+`autoSetupMeasurementComplete()`, `autoSetupDisabledConfirmed()`,
+`autoSetupIndexFound()`, `autoSetupLastState()`, `autoSetupError()`, and
+`autoSetupLastResult(result)` expose the outcome. Completion/state information is
+historical, not continuous monitoring.
+
+The optional arguments to `startAutoSetup(now, measurementTimeoutMs,
+stageTimeoutMs, sdoTimeoutMs, pollIntervalMs)` default to 120000, 5000, 1000, and
+100 ms respectively. These are configurable application budgets, not timing
+guarantees from the manual. The manual warns that Auto Setup can delay fieldbus
+processing. Polling does not renew the measurement deadline.
+
+Failures stop further sequence requests and drain outstanding results. They do
+not prove standstill or automatically disable the motor. The measurement trigger
+is never retried; once it is attempted, both sequence-start methods require a
+manual restart before another attempt. Generic low-level commands remain
+available after the sequence ends. Recover an uncertain SDO channel externally
+before sending more SDO requests.
+
+Manual references: pp. 26-28 and 79 for Auto Setup; p. 254 for NanoJ Control.
+
 ## Tests and builds
 
 From the repository root, with a native C++11 compiler and assertions enabled:
@@ -90,6 +150,8 @@ g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/power_up_test.cpp -o tmp/po
 ./tmp/power_up_test
 g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/sdo_client_test.cpp -o tmp/sdo_client_test
 ./tmp/sdo_client_test
+g++ -std=c++11 -Wall -Wextra -Werror -pedantic tests/auto_setup_test.cpp -o tmp/auto_setup_test
+./tmp/auto_setup_test
 ```
 
 On Windows, create `tmp` with PowerShell `New-Item -ItemType Directory -Force tmp`,
@@ -98,7 +160,10 @@ and do not access a motor. They cover transitions, starting states, exclusive
 shared-client busy handling, mode verification, polling, timeouts, rollover, late replies, faults,
 SDO aborts, TX failure, and the existing SDO/controlword behavior.
 
-Both suites have been compile-checked with Arduino ARM GCC and strict warnings.
+All three suites have been compile-checked with Arduino ARM GCC and strict warnings.
+Auto Setup tests cover preconditions, exact command sequencing, index/no-index
+completion, stale flags, faults, timeouts, lost trigger acknowledgements, disable
+failure, late replies, and restart handling.
 Runtime assertions and physical motor behavior have not been verified here.
 
 To compile the sketch with the installed board core:
